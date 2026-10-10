@@ -1,6 +1,8 @@
 # Madras Menu Backend
 
-Status as of 2026-09-20: a real, running FastAPI service — authentication, a table-driven permissions system, project/subproject/invoice CRUD, invoice PDF generation, a client accept/reject flow, and a real notification log (not a boolean flag) are all built, tested, and verified end-to-end against the local dev database. The role vocabulary is `vendor`/`client` (not `admin`/`client`), and the per-project catering engagement entity is `Subproject` (not `Service`) — see **Vocabulary: vendor and subproject** below for why. The dish-hierarchy/knowledge-graph work (below) is a separate, still-local-only prototype, currently paused pending a decision on how to run its classification step at scale. No GCP infra, no production database writes yet — everything so far targets the local Docker Postgres only.
+Status as of 2026-10-10: a running FastAPI service with authentication, table-driven permissions, organization-scoped multi-tenancy, project/subproject/invoice CRUD, invoice PDFs, payments with an automatically maintained billing summary (including overdue), and notifications. Everything is tested against the local Docker Postgres; there's no GCP infra or production database yet. The dish-hierarchy work below is a separate prototype, paused.
+
+**Schema, constraints, invoice lifecycle and local setup: see [[Schema]].**
 
 ## What this repo is
 
@@ -22,7 +24,9 @@ Real, working, not a stub. Email + password only for now — Google Sign-In was 
 
 - **Passwords**: `bcrypt` directly (`auth/security.py`), not `passlib` — `passlib`'s bcrypt backend has a real, documented incompatibility with `bcrypt>=4.1`. Optional at user-creation time (`POST /users`) — a `user_data` row can exist with no login capability at all, which is the normal case for a client a vendor hasn't given portal access to yet.
 - **Tokens**: `PyJWT`, `HTTPBearer` (not `OAuth2PasswordBearer` — login is a JSON body, not form-encoded). Access-token-only, no refresh flow yet, so the default expiry (`JWT_EXPIRE_MINUTES`, 720 = 12h) is deliberately longer than a typical short-lived access token to stay usable for a day's work.
-- **No open self-registration.** `POST /users` (the only way a new account gets created) is itself vendor-only — closing off the obvious risk of an unauthenticated caller creating themselves as `role="vendor"`. This creates a real bootstrap problem (how does the *first* vendor get created, if creating any user requires already being one?) — solved out-of-band, by inserting the first vendor row directly against the database, the same way a production deployment of this app would need to once. There is no API path for this on purpose.
+- **No open self-registration.** `POST /users` (the only way a new account gets created) is itself vendor-only — closing off the obvious risk of an unauthenticated caller creating themselves as `role="vendor"`. This creates a real bootstrap problem (how does the *first* vendor get created, if creating any user requires already being one?) — solved out-of-band by `scripts/seed_dev.py`, which creates the first organization and vendor directly in the database. There is no API path for this on purpose.
+- **Multi-tenant by organization.** Every user and project belongs to an organization, and every route only sees the caller's own org (cross-org requests get a `404`, covered by `tests/test_tenant_isolation.py`). A `platform_admin` role exists, but it's still org-scoped; a cross-org view is deferred.
+- **Users are disabled, not deleted**, once they have history (`user_disabled`).
 - **Authorization is a real permissions table, not hardcoded role checks** — see its own section below. Whatever a role *isn't* explicitly granted, it doesn't have.
 - Beyond the table: users are also scoped to their own data by identity/relationship where a blanket permission doesn't apply — `user_projects` (a many-to-many table that existed in the schema but was never wired up until this work) for projects/subprojects, and `invoiceAssignedTo` directly for invoices — a deliberately different rule, since an invoice is billed to a *person*, not scoped by project the way subprojects are (see Invoicing below for how invoices relate to projects instead).
 - **Every route requires a valid token.** Reads are either gated by a specific permission (users, tax categories, the menu/hierarchy catalog, embeddings) or scoped as above; every write anywhere in the app requires a permission, with one deliberate exception — a client can `PATCH /invoices/{id}/accept` or `/reject` on their **own** invoice (see Invoicing below) with no permission required at all, since that's an identity check, not a role capability.
@@ -30,19 +34,24 @@ Real, working, not a stub. Email + password only for now — Google Sign-In was 
 
 ## Permissions table
 
-Real RBAC, not a hardcoded `if role == "admin"` scattered across routes. Two tables: `permissions` (one row per granular action — `project:create`, `invoice:view_all`, `tax_category:manage`, 25 in total) and `role_permissions` (which roles have which permissions — keyed by the plain role-name string `User.userRole` already uses, not a separate `roles` table, since roles aren't independent entities with their own attributes here).
+Real RBAC, not a hardcoded `if role == "admin"` scattered across routes. Two tables: `permissions` (one row per granular action — `project:create`, `invoice:view_all`, `tax_category:manage`, 33 in total) and `role_permissions` (which roles have which permissions — keyed by the plain role-name string `User.userRole` already uses, not a separate `roles` table, since roles aren't independent entities with their own attributes here).
 
 - **`auth/dependencies.py`'s `require_permission("name")`** replaces every former `require_admin` dependency; `user_has_permission(user, name, db)` is the same check for the inline "vendor or scoped" branches that stay everywhere a user can see a restricted slice of something they don't have blanket access to.
 - **Deliberately fine-grained** — one permission per resource+action (`user:create`, `user:update`, `user:delete`, not one `user:manage`) — because the whole point is letting a future role (`staff`, `chef`, anticipated in this project's original notes but never built) get a genuinely different subset of capabilities than vendor, not just "less than vendor." A few low-stakes, purely-internal areas (tax categories, the hierarchy/knowledge-graph tables, embeddings) are still gated by one coarse permission each, since there's no real scenario yet where a role needs some-but-not-all of those.
-- **Today only `vendor` has any rows in `role_permissions`** (all 25) — `client` has none, because a client's access is entirely identity/resource-scoped (the bullet points above), not permission-table-driven. Granting a new role a specific capability — e.g. letting `staff` create menu items — is now a single `INSERT INTO role_permissions` with **no code change and no redeploy**, verified for real: created a `staff` user with zero permissions (got a real `403`), granted it `menu_item:create` via one SQL insert, and the exact same request succeeded immediately.
-- **The seed list lives in exactly one place**, `auth/permissions.py` — imported by both the real Alembic migration (`f9c2faedaeb0_...`) and the test suite's `conftest.py` (which builds its schema via `Base.metadata.create_all()`, bypassing Alembic entirely, so it needs its own seeding step). Two hand-maintained copies of this list was exactly the kind of drift that caused a real bug earlier in this project's hierarchy-tree work — not repeating that mistake here.
+- **`vendor` and `platform_admin` hold the rows in `role_permissions`** (`platform_admin` has all of them, including `user:grant_platform_admin`, which vendors don't) — `client` has none, because a client's access is entirely identity/resource-scoped (the bullet points above), not permission-table-driven. Granting a new role a specific capability — e.g. letting `staff` create menu items — is now a single `INSERT INTO role_permissions` with **no code change and no redeploy**, verified for real: created a `staff` user with zero permissions (got a real `403`), granted it `menu_item:create` via one SQL insert, and the exact same request succeeded immediately.
+- **The seed list lives in exactly one place**, `auth/permissions.py` — imported by both the baseline Alembic migration (`b1717c5e72f7_baseline_schema.py`) and the test suite's `conftest.py` (which builds its schema via `Base.metadata.create_all()`, bypassing Alembic entirely, so it needs its own seeding step). Two hand-maintained copies of this list was exactly the kind of drift that caused a real bug earlier in this project's hierarchy-tree work — not repeating that mistake here.
 
 ## Invoicing
 
 - **Invoices belong to a project**, not just a user (`Invoice.projectAssociatedTo`) — a project can have several over its lifecycle (deposit, balance, revisions), which is why this is a real foreign key, not the one-invoice-per-project field it replaced (`Project.project_invoice`, declared in the schema for a long time but never actually populated or queried by anything — removed once the real link existed).
 - **`Project.finalInvoiceId`** points at the one invoice, among possibly several, that the client actually went ahead with — never inferred automatically from status or recency, only ever set explicitly via `PATCH /projects/{id}/final-invoice/{invoice_id}` (vendor-only, validates the invoice actually belongs to that project before accepting it).
 - **A PDF is generated for every invoice**, automatically, on both creation and every subsequent update (`services/invoice_pdf.py`, `reportlab` — no system-level dependencies, unlike `weasyprint`) — generate-and-store, not generate-on-demand, so `GET /invoices/{id}/pdf` is always serving the invoice's current state, never a stale creation-time snapshot.
-- **A client can accept or reject their own invoice** (`PATCH /invoices/{id}/accept` / `/reject`) — the one place in the entire app where a non-vendor can write anything. Doing so sets a real `Accepted` status (kept distinct from `Paid` — agreeing to an invoice and payment actually being received are different events) or `Declined`, and notifies **both** the client and the project's vendor — see Notifications below for how, which replaces the plain-boolean flag this used to set.
+- **The billed client must be a member of the project**, and a subproject must belong to the invoice's project. Both are checked in the routes and enforced by composite foreign keys.
+- **Lifecycle: `Assigned → Accepted → Paid`, or `Assigned → Declined`** (final). New invoices start as `Assigned`; nobody sets the status directly. A client (or vendor) accepts or rejects through `PATCH /invoices/{id}/accept` / `/reject`, which are idempotent and notify both the client and the vendor. `Paid` is set automatically when payments cover the invoice, and undone if a payment is voided.
+- **Payments** are recorded by the vendor (offline: cash, cheque, transfer), only on accepted invoices, and never beyond the remaining balance. The invoice row is locked while a payment is recorded, so simultaneous payments can't overpay.
+- **`billing_info`** keeps a per-subproject summary (invoiced, paid, balance, status, next due date), recomputed on every invoice or payment change. `overdue` is decided when read.
+- **Due dates** default to 7 days before the event and move with it when it's rescheduled. Invoices are soft-deleted, and only before the client accepts.
+- Full rules and the diagram: [[Schema]].
 - Two real Postgres/SQLAlchemy issues surfaced building this, worth knowing if you touch this code: `Invoice.project` needed an explicit `foreign_keys=` once `Project.finalInvoiceId` created a second FK path between the same two tables (otherwise SQLAlchemy can't tell which column defines the relationship), and that same mutual-FK cycle silently broke `Base.metadata.create_all()`/`drop_all()` for the test database until the newer FK was marked `use_alter=True`.
 
 ## Notifications
@@ -74,13 +83,11 @@ Two renames applied across the whole app, schema included — worth understandin
 
 - **`admin` → `vendor`** (role name and `Project.adminOnProject`/`Project.admin` → `vendorOnProject`/`vendor`). `client` is unchanged. This is purely a business-vocabulary correction — the caterer running the platform is a vendor to their own clients, not an "admin" of them — not a change in capability: the role still holds every row in `role_permissions` (see Permissions table above).
 - **`Service` → `Subproject`** (the per-project catering engagement entity — cuisine, guest count, venue, date — one project can have several). This one resolves a real naming collision, not just a wording preference: `services/` is this app's service-*layer* convention (`services/users.py`, `services/invoices.py`, the business-logic layer between routes and models), and `services/service.py` for the *entity* was confusing on sight in a way `services/subproject.py` isn't.
-- Both renames reached the live database via real Alembic migrations — column/table/type renames plus a data migration (`UPDATE user_data SET role = 'vendor' WHERE role = 'admin'`), not a drop-and-recreate — so existing rows survived. `permissions`/`role_permissions` entries follow the same pattern (`subproject:view_all`, `subproject:create`, etc.).
+- Both renames originally reached the database through Alembic migrations, since folded into the October 2026 baseline migration (the old history is in git). `permissions`/`role_permissions` entries follow the same pattern (`subproject:view_all`, `subproject:create`, etc.).
 
-## Schema ownership — a deliberate fork from Prisma, not a port
+## Schema ownership
 
-This repo's SQLAlchemy models (`user_data`, `projects`, `invoices`, `subprojects`) are a **new domain model, built independently as needed** — not a port of `madras-menu-studio`'s `Event`/`Occasion`/`PriceTier`. That earlier plan (port the existing Prisma schema unchanged) is explicitly abandoned; the design has changed enough that these two schemas now coexist permanently in the same database rather than one replacing the other on a timeline.
-
-`tax_categories`, `menu_items`, and `item_relationships` are the one exception — modeled here in SQLAlchemy too, but only for querying/writing against Prisma's existing tables, never for Alembic to alter. **`alembic/env.py` enforces this structurally**, not just by convention: an `include_object` hook restricts every autogenerate diff to an explicit `OWNED_TABLES` allowlist (`user_data`, `projects`, `invoices`, `subprojects`, `user_projects`, `menu_item_embeddings`, `permissions`, `role_permissions`, `notifications`). This exists because the very first autogenerate run — before this hook — proposed dropping all 14 of `madras-menu-studio`'s Prisma-managed tables, since nothing in this app's metadata declared them yet. That was caught by hand before applying it, but with the two schemas now coexisting indefinitely, "catch it by eye every time" isn't a strong enough safety net — verified afterward with a real autogenerate run: before the fix, `tax_categories`/`menu_items`/`item_relationships` incorrectly showed up as "detected added table" (a different symptom of the same underlying problem — `include_name`, tried first, excludes a table from only one side of the reflected-vs-metadata comparison, not both); switching to `include_object` produces a genuinely empty diff against the real database.
+The SQLAlchemy models are this backend's own domain model, not a port of `madras-menu-studio`'s Prisma schema. Since the October 2026 rebuild from a single baseline migration, Alembic owns every table, including the formerly Prisma-managed menu tables, so the old `OWNED_TABLES` allowlist is gone. Details on [[Schema]].
 
 ## Local dev database
 
@@ -90,6 +97,8 @@ Runs via Docker (`docker-compose.yml` + `docker/Dockerfile`) — switched from P
 cd ~/madras-menu-backend
 docker compose up -d --build
 ```
+
+Migrations, seeding and tests: see [[Schema#setup]].
 
 Spot-checking the raw tables by eye: `item_relationships` only stores ids. A read-only view resolves them to names —
 
@@ -224,7 +233,10 @@ python3 hierarchy/traverse.py --mermaid tree_diagram.md
 ## Next steps (not yet done)
 
 **Backend (auth/invoicing side):**
-- Google Sign-In, SendGrid-based invite emails, and refresh tokens — all explicitly deferred, not forgotten.
+- Google Sign-In, SendGrid-based invite emails, and refresh tokens — all explicitly deferred, not forgotten. Invited clients exist as users with no password, but there's no "set your first password" endpoint yet.
+- Project status transitions (ticket C7), waiting on the frontend's status list.
+- Idempotency keys for payments and invoice creation, so a retried request isn't recorded twice.
+- A payment reminder scheduler, using `billing_info.next_due_date`.
 - The permissions table mechanism is real and working, but no `staff`/`chef` role actually exists yet with a real, considered subset of permissions granted — that's now a data decision (which rows to insert), not an engineering one.
 - The actual client/vendor dashboards — this backend can answer "which projects/invoices are mine" and "who needs notifying" (via `/notifications/unread`), but no aggregation endpoint or frontend exists yet.
 - Porting `MenuGenerator.ts`/`pricingService.ts`/`noRepeatLedger.ts` from the old repo (the original "Step 1," still on hold).
