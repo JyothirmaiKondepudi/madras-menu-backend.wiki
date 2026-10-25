@@ -1,6 +1,51 @@
 # Schema
 
-The database schema of the backend, as of migration `5bb8ebe4bd8d` (October 2026). Alembic owns every table; there is no Prisma schema in this database anymore.
+The database schema of the backend, as of migration `0b2e58333f53` (October 2026). Alembic owns every table; there is no Prisma schema in this database anymore. The models in `models/` are the source of truth; `\d <table>` in `psql` shows any table's full details.
+
+This is the **customer** database (`madras_menu_local`). The admin service has its own, separate database; see the `madras-menu-admin-backend` repo.
+
+## At a glance
+
+An arrow points from parent to child: "has many", through a foreign key on the child.
+
+```mermaid
+flowchart TB
+    org["organizations<br/>one row per caterer (tenant)"]
+    users["user_data<br/>vendors and clients"]
+    projects["projects<br/>a booking"]
+    orgcat["rate_card, equipment<br/>the caterer's own price list"]
+    up["user_projects<br/>who is on a project"]
+    subs["subprojects<br/>the events"]
+    extras["billing_info, account_activity"]
+    inv["invoices<br/>per project or per event"]
+    pay["invoice_line_items,<br/>billing_history"]
+    notif["notifications<br/>per user"]
+
+    org --> users
+    org --> projects
+    org --> orgcat
+    users --> up
+    projects --> up
+    projects --> subs
+    subs --> extras
+    projects --> inv
+    subs --> inv
+    inv --> pay
+    inv --> notif
+```
+
+## All tables, by area
+
+| Area | Tables | Notes |
+|---|---|---|
+| Tenant and people | `organizations`, `user_data`, `permissions`, `role_permissions` | The users table is `user_data`, not `users`. Roles (`vendor`, `client`, `platform_admin`) map to permissions through `role_permissions`. |
+| Projects and events | `projects`, `user_projects`, `subprojects`, `billing_info`, `account_activity` | `user_projects` is a join table: its primary key is `(user_id, project_id)`. A subproject's event date is `subproject_date`. |
+| Invoicing | `invoices`, `invoice_line_items`, `billing_history`, `invoice_number_counters`, `notifications` | `invoice_number_counters` hands out `INV-YYYY-NNNN` per organization per year. |
+| Per-caterer catalog | `rate_card`, `equipment` | Belong to an organization. `rate_card` replaced the old `price_tiers` table. |
+| Shared menu catalog | `menu_items`, `menu_item_embeddings` (pgvector), `item_relationships`, `tax_categories`, `live_stations` | No organization column: one catalog for everyone. `item_relationships` is the dish hierarchy. |
+| Operations | `api_logs` | One row per API request (BE-24). |
+
+22 tables in all, plus Alembic's `alembic_version`.
 
 ## Core tables
 
@@ -21,6 +66,10 @@ erDiagram
     user_data ||--o{ notifications : "recipient"
     invoices |o--o{ notifications : "related"
     projects |o--o{ account_activity : "logged"
+    invoices ||--o{ invoice_line_items : "lines"
+    organizations ||--o{ invoice_number_counters : "INV numbering"
+    organizations ||--o{ rate_card : "prices"
+    organizations ||--o{ equipment : "rentals"
 
     organizations {
         uuid org_id PK
@@ -76,7 +125,7 @@ erDiagram
     }
 ```
 
-Not shown, and independent of the tables above: the menu catalog (`menu_items`, `item_relationships`, `menu_item_embeddings`, `tax_categories`, `live_stations`, `price_tiers`), `permissions` / `role_permissions`, and `api_logs`.
+Not shown, and independent of the tables above: the shared menu catalog (`menu_items`, `item_relationships`, `menu_item_embeddings`, `tax_categories`, `live_stations`), `permissions` / `role_permissions`, and `api_logs`.
 
 ## Rules the schema enforces
 
@@ -86,7 +135,17 @@ Not shown, and independent of the tables above: the menu catalog (`menu_items`, 
 - `invoices_assignee_project_member_fkey`: the billed client must be linked to the invoice's project in `user_projects`.
 - `invoices_subproject_in_project_fkey`: the subproject must belong to the invoice's project. Skipped for project-level invoices.
 
-**Deletes.** Foreign keys use `ON DELETE RESTRICT` unless the child is disposable (`user_projects`, `notifications` cascade; activity and logs set null). Invoices are soft-deleted.
+**Deletes.** Foreign keys use `ON DELETE RESTRICT` unless the child is disposable (`user_projects`, `notifications` cascade; activity and logs set null). Invoices are soft-deleted. What happens to the children when a parent row is deleted:
+
+| Deleting a… | Blocked by (RESTRICT) | Removed with it (CASCADE) | Link cleared (SET NULL) |
+|---|---|---|---|
+| organization | `user_data`, `projects` | `rate_card`, `equipment`, `invoice_number_counters` | `api_logs` |
+| project | `subprojects`, `invoices` | `user_projects` | `account_activity` |
+| subproject | `billing_info`, `invoices` | | `account_activity` |
+| invoice | `billing_history` | `notifications`, `invoice_line_items` | `projects.final_invoice_id` |
+| user | `projects` (as vendor), `invoices` (billed to) | `user_projects`, `notifications` | `account_activity`, `api_logs` |
+
+So an organization with any users or projects can't be deleted by accident; those have to go first.
 
 **Invoice lifecycle** (`services/invoice_status.py`):
 
@@ -142,6 +201,27 @@ docker exec madras-postgres psql -U postgres -d madras_menu_local -c "DROP SCHEM
 ```
 
 then run the migrations again.
+
+### Looking at the data
+
+Postgres runs in the `madras-postgres` container. Open `psql` inside it:
+
+```bash
+docker exec -it madras-postgres psql -U postgres -d madras_menu_local
+```
+
+(Docker Desktop's Exec tab opens a shell, not the database: run `psql -U postgres -d madras_menu_local` there first.) Inside `psql`, backslash commands are psql's own and SQL statements end with `;`:
+
+| Command | Shows |
+|---|---|
+| `\dt` | all tables |
+| `\d organizations` | one table's columns, constraints and indexes |
+| `\x` | toggles vertical output, for wide rows |
+| `select org_id, org_name from organizations;` | rows |
+| `select * from alembic_version;` | the migration the database is at |
+| `\q` | quit |
+
+A GUI such as TablePlus or DBeaver works too: host `localhost`, port `5433`, user `postgres`, database `madras_menu_local`.
 
 ### Writing migrations
 
