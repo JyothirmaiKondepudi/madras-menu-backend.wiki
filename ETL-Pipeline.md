@@ -1,8 +1,11 @@
 # The hierarchy ETL pipeline
 
-Moved out of the main `README.md` on purpose — this is the detailed, elaborate reference for how dishes actually get classified into the tree; the main README keeps only a short pointer here. Two versions are documented below: the **manual pipeline** (how every edge currently in the database was actually produced, up through 682 items) and the **embedding-driven pipeline** (the design being built now, to automate the rest). Nothing in the manual version becomes wrong once the automated version exists — they're the same six conceptual stages, differing in how "Classify" actually happens.
+Moved out of the main `README.md` on purpose — this is the detailed, elaborate reference for how dishes actually get classified into the tree; the main README keeps only a short pointer here. Two versions are documented below: the **manual pipeline** (how every edge recorded so far was produced: 682 items and 88 edges, last counted before the 2026-10-02 database rebuild) and the **embedding-driven pipeline** (the design being built now, to automate the rest). Nothing in the manual version becomes wrong once the automated version exists — they're the same six conceptual stages, differing in how "Classify" actually happens.
 
-## Version 1 — manual (how the tree got to 682 items / 88 edges)
+
+> Paths below are written without the `/api/v1` prefix that every API route now has (see README, API paths).
+
+## Version 1 — manual (how the first 682 items / 88 edges were classified)
 
 ```mermaid
 graph TD
@@ -27,7 +30,7 @@ flowchart TD
     C -->|"POST /menu-items/{id}/embedding"| D[("menu_item_embeddings<br/>table")]
     D --> E["Semantic search<br/>top-K similar existing dishes"]
     E -->|"GET /embeddings/search"| F["Candidate parent(s)<br/>retrieved by similarity"]
-    F --> G["Classify<br/>LangChain agent + Ollama reasons over candidates"]
+    F --> G["Classify (not built)<br/>a model reasons over candidates"]
     G --> H["Proposal: parent_id or root<br/>+ reason + confidence"]
     H --> I{"Human review"}
     I -->|rejected| Z["Discard<br/>no write"]
@@ -52,11 +55,11 @@ flowchart TD
 
 **3. Generate embedding** — for each item needing classification, build its embedding text (`name + course + cuisine_tags`, e.g. `"Tamarind rice (rice_biryani, south_indian, tamil, telugu_andhra)"`) and call Ollama's local embedding API (`nomic-embed-text`, 768-dimensional vectors) via `POST /menu-items/{id}/embedding`.
 
-**4. Store embedding** — the vector is upserted into `menu_item_embeddings` — a brand-new table, added to Alembic's `OWNED_TABLES`, with zero changes to `menu_items` itself (see the main README's "Schema ownership" section for why that boundary matters).
+**4. Store embedding** — the vector is upserted into `menu_item_embeddings` — its own table, with zero changes to `menu_items` itself.
 
 **5. Semantic search** — `GET /embeddings/search?text=...` embeds the query text the same way, then runs a `pgvector` similarity query (`ORDER BY embedding <=> query_embedding`) against `menu_item_embeddings`, returning the top-K closest existing dishes. This is what correctly matches something like `"Tamarind infused rice with roasted peanuts and cashews and tempering"` to the real `Tamarind rice` row, despite zero shared vocabulary — a plain keyword search would miss that connection entirely.
 
-**6. Classify** — a LangChain agent (Ollama as the underlying model) reasons over the retrieved candidates — not a fixed static list, actual retrieved matches — and proposes a `parent_id` (or `"root"`), with a `reason` and `confidence`, same output shape `hierarchy/schema.py` has always defined.
+**6. Classify** *(not built: a prototype was added in `31f268e` and removed in `5a8f9a0`; see the README's Next steps)* — a model (Ollama or Gemini) reasons over the retrieved candidates — not a fixed static list, actual retrieved matches — and proposes a `parent_id` (or `"root"`), with a `reason` and `confidence`, same output shape `hierarchy/schema.py` has always defined.
 
 **7. Human review** — unchanged in spirit from Version 1: nothing gets written without a person looking at the proposal first. A rejected proposal is simply discarded; nothing about the tree changes.
 
@@ -82,11 +85,11 @@ flowchart TD
 | `DELETE` | `/item-relationships/{child_id}` | remove one edge (item becomes a root) |
 | `DELETE` | `/item-relationships/nodes/{item_id}` | remove an item from the hierarchy entirely, reparenting its children |
 
-The last three already exist and are tested (`tests/test_item_relationships.py`); `/menu-items/{id}/embedding` and `/embeddings/search` are the two new ones this design calls for.
+The last three already exist and are tested (`tests/test_item_relationships.py`); `/menu-items/{id}/embedding` and `/embeddings/search` were added for this design and exist now.
 
 ## Current status
 
-`menu_item_embeddings` is real — created via a genuine Alembic migration (`alembic/versions/4821e0dd3b67_...py`), verified with an actual `pgvector` similarity query (not just a structure check), then emptied back out since that test row wasn't a real embedding. `embeddings/model.py` holds the SQLAlchemy model. One real bug caught along the way, worth remembering: Alembic's autogenerate referenced the `Vector` column type without importing it in the generated migration file — a known gap with custom column types — caught by reading the diff before applying it, not by running it and hoping.
+`menu_item_embeddings` is real — created by the baseline migration (`alembic/versions/b1717c5e72f7_baseline_schema.py`; the original `4821e0dd3b67` migration was folded into it in the 2026-10-02 rebuild), verified with an actual `pgvector` similarity query (not just a structure check), then emptied back out since that test row wasn't a real embedding. `embeddings/model.py` holds the SQLAlchemy model. One real bug caught along the way, worth remembering: Alembic's autogenerate referenced the `Vector` column type without importing it in the generated migration file — a known gap with custom column types — caught by reading the diff before applying it, not by running it and hoping.
 
 **Database setup is now complete**, beyond the bare table:
 - An **HNSW index** (`menu_item_embeddings_hnsw_cosine`, `vector_cosine_ops`) on the `embedding` column — pgvector 0.8.6 is installed, well past what HNSW needs. HNSW specifically (not IVFFlat) because it builds incrementally as rows are inserted, so it's fine to create on the currently-empty table rather than needing a representative sample of real vectors upfront the way IVFFlat does. `vector_cosine_ops` matches the `<=>` operator the search query actually uses — an index built with the wrong ops class silently never gets used by a query using a different distance operator.
