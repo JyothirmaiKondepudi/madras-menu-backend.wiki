@@ -1,6 +1,6 @@
 # Schema
 
-The database schema of the backend, as of migration `bad71e322a9c` (November 2026). Alembic owns every table; there is no Prisma schema in this database anymore. The models in `models/` are the source of truth; `\d <table>` in `psql` shows any table's full details.
+The database schema of the backend, as of migration `feecf9d204b2` (November 2026). Alembic owns every table; there is no Prisma schema in this database anymore. The models in `models/` are the source of truth; `\d <table>` in `psql` shows any table's full details.
 
 This is the **customer** database (`madras_menu_local`). The admin service has its own, separate database; see the `madras-menu-admin-backend` repo.
 
@@ -46,10 +46,10 @@ flowchart TB
 | Tenant and people | `organizations`, `user_data`, `permissions`, `role_permissions` | The users table is `user_data`, not `users`. Roles (`vendor`, `client`, `platform_admin`) map to permissions through `role_permissions`. |
 | Projects and events | `projects`, `user_projects`, `subprojects`, `billing_info`, `account_activity` | `user_projects` is a join table: its primary key is `(user_id, project_id)`. A subproject's event date is `subproject_date`. |
 | Invoicing | `invoices`, `invoice_line_items`, `billing_history`, `invoice_number_counters`, `notifications` | `invoice_number_counters` hands out `INV-YYYY-NNNN` per organization per year. |
-| Per-caterer catalog | `rate_card`, `equipment`, `live_stations` | Belong to an organization. `rate_card` replaced the old `price_tiers` table. Live station names are unique per caterer. |
+| Per-caterer catalog | `menu_items`, `menu_item_embeddings` (pgvector), `item_relationships`, `rate_card`, `equipment`, `live_stations` | Belong to an organization. Dish names are unique per caterer; `item_relationships` (the dish hierarchy) has composite foreign keys so a link can't join two caterers' dishes, and embeddings belong to their dish. `rate_card` replaced the old `price_tiers` table. Live station names are unique per caterer; a station records its meal times and may have no price yet. |
 | Per-caterer pricing | `pricing_models`, `pricing_tiers`, `pricing_tier_courses`, `pricing_base_rates`, `pricing_adjustments`, `pricing_tier_additions`, `pricing_policies` | One pricing model per caterer per version; every other table belongs to a model. Composite foreign keys stop a row pointing at another caterer's or another version's rows. Data model only: no API or calculator yet. See [[Pricing-Model]]. |
 | Quotes | `quotes`, `quote_lines`, `quote_dishes` | A price offered for a subproject, frozen: lines and dishes are copies, never recalculated. See [[Pricing-Model]]. |
-| Shared menu catalog | `menu_items`, `menu_item_embeddings` (pgvector), `item_relationships`, `tax_categories` | No organization column: one catalog for everyone. `item_relationships` is the dish hierarchy. |
+| Shared | `tax_categories` | No organization column: one list for everyone. |
 | Operations | `api_logs` | One row per API request (BE-24). |
 
 22 tables in all, plus Alembic's `alembic_version`.
@@ -132,7 +132,7 @@ erDiagram
     }
 ```
 
-Not shown, and independent of the tables above: the shared menu catalog (`menu_items`, `item_relationships`, `menu_item_embeddings`, `tax_categories`), `permissions` / `role_permissions`, and `api_logs`.
+Not shown, and independent of the tables above: the dish catalog (`menu_items`, `item_relationships`, `menu_item_embeddings`), `tax_categories`, `permissions` / `role_permissions`, and `api_logs`.
 
 ## Rules the schema enforces
 
@@ -146,7 +146,7 @@ Not shown, and independent of the tables above: the shared menu catalog (`menu_i
 
 | Deleting a… | Blocked by (RESTRICT) | Removed with it (CASCADE) | Link cleared (SET NULL) |
 |---|---|---|---|
-| organization | `user_data`, `projects`, the `pricing_*` tables, `quotes` | `rate_card`, `equipment`, `live_stations`, `invoice_number_counters` | `api_logs` |
+| organization | `user_data`, `projects`, `menu_items`, the `pricing_*` tables, `quotes` | `rate_card`, `equipment`, `live_stations`, `invoice_number_counters` | `api_logs` |
 | project | `subprojects`, `invoices` | `user_projects` | `account_activity` |
 | subproject | `billing_info`, `invoices`, `quotes` | | `account_activity` |
 | invoice | `billing_history` | `notifications`, `invoice_line_items` | `projects.final_invoice_id`, `quotes.invoice_id` |

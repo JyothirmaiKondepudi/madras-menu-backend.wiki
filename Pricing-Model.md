@@ -114,10 +114,15 @@ business really prices differently.
 ## Live stations
 
 `live_stations` is each caterer's add-on catalog: name, cuisine (`region`),
-`veg_nonveg` (`veg`, `nonveg`, `both`), price per guest, minimum guests,
+`veg_nonveg` (`veg`, `nonveg`, `both`), `meal_periods` (`breakfast`, `lunch`,
+`dinner`; empty means not specified), price per guest, minimum guests,
 equipment needed, description, active. Names are unique per caterer ignoring
 case. Any pricing method can add a station to a quote; the quote copies its
 price.
+
+The price may be empty, so a caterer's list can be loaded before it is
+priced. A station with no price can't be added to a quote (the quote
+endpoints must refuse it).
 
 Load a caterer's list from CSV (safe to re-run: an existing name is updated,
 not duplicated; any invalid row stops the whole import and is reported):
@@ -127,9 +132,9 @@ DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5433/madras_menu_
   env/bin/python scripts/import_live_stations.py --org-id <org uuid> --csv stations.csv --dry-run
 ```
 
-Columns: `name`, `region`, `veg_nonveg`, `price_per_person` (required);
-`min_guests`, `description`, `equipment_needed` (separated by `;` or `|`),
-`active` (optional). Header names are matched ignoring case and punctuation,
+Columns: `name`, `region`, `veg_nonveg` (required); `price_per_person`,
+`meals` (separated by `;` or `|`), `min_guests`, `description`,
+`equipment_needed` (separated by `;` or `|`), `active` (optional). Header names are matched ignoring case and punctuation,
 so `Veg/Nonveg` and `Price Per Person` work.
 
 ## Quotes
@@ -175,6 +180,7 @@ and no migration guesses which organization is Madras.
 | --- | --- |
 | `a7b83c91d204` | creates `pricing_tiers`, `pricing_base_rates`, `pricing_adjustments`, `pricing_tier_additions` |
 | `bad71e322a9c` | adds `pricing_models` and links those four tables to it; adds `pricing_tier_courses`, `pricing_policies`, `pricing_adjustments.price_weight`; makes `live_stations` caterer-owned; adds `quotes`, `quote_lines`, `quote_dishes` |
+| `552b37e24963` | adds `live_stations.meal_periods`; lets `live_stations.price_per_person` be empty. Its downgrade stops if any station has no price |
 
 `bad71e322a9c` stops with a clear error if the pricing tables or
 `live_stations` already have rows, since those rows have no pricing model or
@@ -197,9 +203,11 @@ rate card, BE-07) dropped it.
    per slot); is a service charge or gratuity normal; should accepting a quote
    create the invoice automatically; quote-level discount versus the invoice's
    adjustment percentage.
-5. Per-caterer dish classes: `price_weight` lives on the shared `menu_items`
-   catalog, so caterers can't classify a dish differently yet.
-6. Load Madras's live stations and rates once they're supplied.
+5. `pricing_adjustments.menu_item_id` and `quote_dishes.menu_item_id` don't
+   yet check that the dish belongs to the same caterer (dishes are per
+   caterer since migration `feecf9d204b2`); add composite foreign keys.
+6. Madras's 44 live stations are loaded without prices; set prices, and load
+   Madras's rates, once they're supplied.
 
 ## Tests
 

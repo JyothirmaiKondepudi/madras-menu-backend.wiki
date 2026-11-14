@@ -65,7 +65,7 @@ flowchart TD
 
 **8. New edge vs. reclassification** — an approved proposal for an item that has no existing parent goes through `POST /item-relationships`; one for an item being *reclassified* (already has a parent, like the `Basmati Pilaf` → `Basmati rice` case) goes through `PATCH /item-relationships/{child_id}` instead. Both routes call into the same `hierarchy/mutations.py` functions underneath (`insert_edge` / `update_edge`).
 
-**9. Node check** — `_item_exists()` in `hierarchy/mutations.py`: both `child_id` and `parent_id` must be real rows in `menu_items`, or the request fails with a `HierarchyError`, turned into a `400` by `main.py`'s global exception handler.
+**9. Node check** — `_item_exists()` in `hierarchy/mutations.py`: both `child_id` and `parent_id` must be real rows in `menu_items` belonging to the caller's organization, or the request fails with a `HierarchyError`, turned into a `400` by `main.py`'s global exception handler.
 
 **10. Self-parent check** — `child_id == parent_id` is rejected outright, same handler.
 
